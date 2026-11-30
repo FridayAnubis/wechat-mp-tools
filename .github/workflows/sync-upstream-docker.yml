@@ -1,0 +1,87 @@
+name: Publish JSON Feed test lite image
+run-name: Publish JSON Feed test lite image (20dd046)
+
+on:
+  push:
+    branches: [ci/json-lite-20dd046]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: json-lite-20dd046
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+      DOCKERHUB_REPOSITORY: ${{ vars.DOCKERHUB_REPOSITORY }}
+      REVISION: 20dd046a08dfb13685f67981e9287847820f04c7
+    steps:
+      - name: Check Docker Hub configuration
+        id: image
+        shell: bash
+        run: |
+          if [[ -z "$DOCKERHUB_USERNAME" || -z "$DOCKERHUB_TOKEN" ]]; then
+            echo "::error::Set the DOCKERHUB_USERNAME and DOCKERHUB_TOKEN repository secrets."
+            exit 1
+          fi
+          image="${DOCKERHUB_REPOSITORY:-${DOCKERHUB_USERNAME}/wechat-mp-tools}"
+          if [[ ! "$image" =~ ^[a-z0-9_-]+/[a-z0-9][a-z0-9._-]*$ ]]; then
+            echo "::error::DOCKERHUB_REPOSITORY must be a lowercase Docker Hub namespace/repository."
+            exit 1
+          fi
+          echo "name=$image" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Checkout the JSON Feed commit
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ env.REVISION }}
+          persist-credentials: false
+
+      - name: Set up QEMU for ARM64
+        uses: docker/setup-qemu-action@v4
+        with:
+          platforms: arm64
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build and push the lite image
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: deploy/docker/Dockerfile
+          build-args: INSTALL_BROWSERS=0
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.image.outputs.name }}:lite-json-20dd046
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ env.REVISION }}
+            org.opencontainers.image.title=WeChat MP Tools Lite
+          cache-from: type=gha,scope=wechat-mp-tools-lite
+          cache-to: type=gha,mode=max,scope=wechat-mp-tools-lite
+
+      - name: Summarize publication
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          {
+            echo "### Published JSON Feed test lite image (amd64 / arm64)"
+            echo "- $IMAGE:lite-json-20dd046"
+            echo "- Source: $REVISION"
+            echo "- Digest: $DIGEST"
+          } >> "$GITHUB_STEP_SUMMARY"
