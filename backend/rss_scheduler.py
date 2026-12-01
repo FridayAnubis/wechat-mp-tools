@@ -615,7 +615,7 @@ class RssScheduler:
     def _fetch_for_account(self, sub: dict):
         """为单个订阅抓取最新文章并执行离线下载（由线程池调度）"""
         from backend.articles import _fetch_articles_page
-        from backend.downloader import download_single_article
+        from backend.downloader import download_single_article, normalize_publish_ts
         from backend.config import load_json, save_json, DOWNLOAD_HISTORY_FILE, OUTPUT_DIR, get_settings
         import random
 
@@ -704,9 +704,12 @@ class RssScheduler:
                         error_msg = ""
                         result = {}
 
+                        # 文章列表 API 的时间（WebUI 显示的 update_time）作为发布时间优先来源
+                        list_publish_ts = normalize_publish_ts(art.get("update_time"))
+
                         for attempt in range(1, max_retries + 1):
                             try:
-                                result = download_single_article(link, out_dir, title)
+                                result = download_single_article(link, out_dir, title, publish_time_hint=list_publish_ts)
                                 if result.get("success"):
                                     success = True
                                     downloaded_path = result.get("path")
@@ -727,6 +730,8 @@ class RssScheduler:
 
                         is_permanent = result.get("is_permanent", False) if isinstance(result, dict) else False
 
+                        pub_ts = list_publish_ts or normalize_publish_ts(result.get("publish_time"))
+
                         if existing_history_item:
                             # 只有当新结果成功，或者之前也是失败时，才更新（避免用失败覆盖成功）
                             if success or not existing_history_item.get("success"):
@@ -739,8 +744,8 @@ class RssScheduler:
                                     existing_history_item["cover_url"] = result.get("cover_url")
                                 if result.get("digest"):
                                     existing_history_item["digest"] = result.get("digest")
-                                if result.get("publish_time"):
-                                    existing_history_item["publish_time"] = result["publish_time"]
+                                if pub_ts:
+                                    existing_history_item["publish_time"] = pub_ts
                         else:
                             existing_history_item = {
                                 "title": result.get("title") or title,
@@ -752,7 +757,7 @@ class RssScheduler:
                                 "path": downloaded_path,
                                 "cover_url": result.get("cover_url") or art.get("cover", ""),
                                 "digest": result.get("digest") or art.get("digest", ""),
-                                "publish_time": result.get("publish_time") or art.get("update_time", int(time.time())),
+                                "publish_time": pub_ts,
                             }
                             history.append(existing_history_item)
                             if norm_link:
@@ -768,7 +773,7 @@ class RssScheduler:
                                 "cover": result.get("cover_url") or art.get("cover", ""),
                                 "digest": result.get("digest") or art.get("digest", ""),
                                 "author": nickname,
-                                "update_time": result.get("publish_time") or art.get("update_time", int(time.time())),
+                                "update_time": pub_ts,
                                 "path": downloaded_path or "",
                             }
                             existing.insert(0, rss_item)

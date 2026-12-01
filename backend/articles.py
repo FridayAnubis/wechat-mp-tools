@@ -1009,6 +1009,7 @@ def _sync_history_from_disk(history: list) -> bool:
 
     existing_paths = {item.get("path") for item in history if isinstance(item, dict) and item.get("path")}
     changed = False
+    from backend.downloader import normalize_publish_ts
 
     try:
         for sdir in scan_dirs:
@@ -1067,7 +1068,8 @@ def _sync_history_from_disk(history: list) -> bool:
                             "path": art_path_str,
                             "cover_url": meta.get("cover_url", ""),
                             "digest": meta.get("digest", ""),
-                            "publish_time": meta.get("publish_time") or int(time_val),
+                            # 发布时间未知时设为0，而不是fallback
+                            "publish_time": normalize_publish_ts(meta.get("publish_time")),
                             "has_markdown": has_md,
                             "has_pdf": has_pdf,
                         }
@@ -1229,7 +1231,7 @@ def delete_history_item(index):
 
 def _do_batch_download(task_id: str, articles: list, account_name: str):
     """执行批量下载（后台线程）"""
-    from backend.downloader import download_single_article
+    from backend.downloader import download_single_article, normalize_publish_ts
 
     settings = get_settings()
     delay = settings.get("request_delay", 0.8)
@@ -1271,10 +1273,13 @@ def _do_batch_download(task_id: str, articles: list, account_name: str):
             error_msg = ""
             result = {}
             review_id = article.get("id") or article.get("aid") or ""
+            # 文章列表给出的时间可以作为发布时间优先来源
+            list_publish_ts = normalize_publish_ts(article.get("update_time"))
 
             for attempt in range(1, max_retries + 1):
                 try:
-                    result = download_single_article(link, out_dir, title, review_id=review_id)
+                    result = download_single_article(link, out_dir, title, review_id=review_id,
+                                                     publish_time_hint=list_publish_ts)
                     if result.get("success"):
                         success = True
                         break
@@ -1319,7 +1324,7 @@ def _do_batch_download(task_id: str, articles: list, account_name: str):
                 "path": downloaded_path,
                 "cover_url": result.get("cover_url", ""),
                 "digest": result.get("digest", ""),
-                "publish_time": result.get("publish_time", int(time.time())),
+                "publish_time": list_publish_ts or normalize_publish_ts(result.get("publish_time")),
                 "has_markdown": result.get("has_markdown", False),
                 "has_pdf": result.get("has_pdf", False),
             }
@@ -1363,7 +1368,7 @@ def _do_batch_download(task_id: str, articles: list, account_name: str):
 
 def _download_article_into_task(task_id: str, article: dict, account_name: str, history: list, index: int = 0):
     """Download one article and update task progress."""
-    from backend.downloader import download_single_article
+    from backend.downloader import download_single_article, normalize_publish_ts
 
     settings = get_settings()
     max_retries = settings.get("max_retries", 3)
@@ -1374,6 +1379,7 @@ def _download_article_into_task(task_id: str, article: dict, account_name: str, 
     link = normalize_wechat_short_url(article.get("link", ""))
     title = article.get("title", f"article_{index + 1}")
     review_id = article.get("id") or article.get("aid") or ""
+    list_publish_ts = normalize_publish_ts(article.get("update_time"))
 
     with _download_lock:
         _download_tasks[task_id]["current"] = title
@@ -1391,7 +1397,8 @@ def _download_article_into_task(task_id: str, article: dict, account_name: str, 
     result = {}
     for attempt in range(1, max_retries + 1):
         try:
-            result = download_single_article(link, out_dir, title, review_id=review_id)
+            result = download_single_article(link, out_dir, title, review_id=review_id,
+                                             publish_time_hint=list_publish_ts)
             if result.get("success"):
                 success = True
                 break
@@ -1428,7 +1435,7 @@ def _download_article_into_task(task_id: str, article: dict, account_name: str, 
         "path": downloaded_path,
         "cover_url": result.get("cover_url", ""),
         "digest": result.get("digest", ""),
-        "publish_time": result.get("publish_time", int(time.time())),
+        "publish_time": list_publish_ts or normalize_publish_ts(result.get("publish_time")),
         "has_markdown": result.get("has_markdown", False),
         "has_pdf": result.get("has_pdf", False),
         "review_id": review_id,

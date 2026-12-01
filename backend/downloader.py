@@ -1175,7 +1175,53 @@ def fetch_wechat_article_html(url: str, review_id: str = "") -> tuple[str, str, 
     return "", clean_orig_url, http_error or browser_error or "抓取文章失败"
 
 
-def download_single_article(url: str, out_dir: Path, title_hint: str = "", _redirect_depth: int = 0, review_id: str = "") -> dict:
+_PUBLISH_TS_MIN = 946684800  # 2000-01-01T00:00:00Z，早于此的值视为无效
+
+
+def normalize_publish_ts(value) -> int:
+    """把各种来源的发布时间规范为 UTC 秒级时间戳；无效或未知返回 0。
+
+    兼容 int/float/纯数字字符串，毫秒级时间戳自动换算为秒；
+    早于 2000 年或晚于当前时间一天以上的值视为无效（防止误匹配到无关数字）。
+    """
+    try:
+        if isinstance(value, bool) or value in (None, ""):
+            return 0
+        ts = float(str(value).strip()) if isinstance(value, str) else float(value)
+    except (TypeError, ValueError):
+        return 0
+    if ts > 1e12:  # 毫秒
+        ts /= 1000.0
+    ts = int(ts)
+    if ts < _PUBLISH_TS_MIN or ts > time.time() + 86400:
+        return 0
+    return ts
+
+
+_HTML_PUBLISH_TS_PATTERNS = (
+    # var ct = "1732852860";（排除 URL 查询参数中的 &ct= / ?ct=）
+    re.compile(r'(?<![&?\w])ct\s*=\s*["\']?(\d{10,13})(?!\d)'),
+    # create_time: JsDecode('1732852860') / var create_time = "1732852860" * 1
+    re.compile(r'\bcreate_time\s*[:=]\s*(?:JsDecode\()?\s*["\']?(\d{10,13})(?!\d)'),
+    # publish_time = "1732852860"（只接受纯时间戳，忽略 "2026-11-29" 这类日期字符串）
+    re.compile(r'\bpublish_time\s*[:=]\s*["\']?(\d{10,13})(?!\d)'),
+)
+
+
+def extract_publish_time_from_html(raw_html: str) -> int:
+    """从微信文章 HTML 中提取发布时间戳 (ct / create_time / publish_time)，失败返回 0。"""
+    if not raw_html:
+        return 0
+    for pattern in _HTML_PUBLISH_TS_PATTERNS:
+        for m in pattern.finditer(raw_html):
+            ts = normalize_publish_ts(m.group(1))
+            if ts:
+                return ts
+    return 0
+
+
+def download_single_article(url: str, out_dir: Path, title_hint: str = "", _redirect_depth: int = 0, review_id: str = "",
+                            publish_time_hint=0) -> dict:
     """
     下载单篇文章 (具备三级抗风控抓取能力)
 
@@ -1185,6 +1231,8 @@ def download_single_article(url: str, out_dir: Path, title_hint: str = "", _redi
         title_hint: 标题提示（可选）
         _redirect_depth: 内部参数，用于防止"阅读全文"跳转无限递归
         review_id: 微信读书文章 reviewId（可选，优先走免风控接口）
+        publish_time_hint: 上游文章列表给出的发布时间（UTC 秒级时间戳，即 WebUI 显示的 update_time），
+            可靠时优先采用；未知传 0
 
     Returns:
         dict: {"success": bool, "title": str, "path": str, "error": str}
@@ -1271,7 +1319,8 @@ def download_single_article(url: str, out_dir: Path, title_hint: str = "", _redi
             original_url = clean_wechat_article_url(original_url)
             if art_dir.exists():
                 shutil.rmtree(art_dir, ignore_errors=True)
-            return download_single_article(original_url, out_dir, title_hint, _redirect_depth=_redirect_depth + 1)
+            return download_single_article(original_url, out_dir, title_hint, _redirect_depth=_redirect_depth + 1,
+                                           publish_time_hint=publish_time_hint)
 
     # 提取封面 URL、描述和发布时间
     cover_url = ""
@@ -1301,15 +1350,13 @@ def download_single_article(url: str, out_dir: Path, title_hint: str = "", _redi
         for k, v in replacements.items():
             digest = digest.replace(k, v)
 
-    publish_time = int(datetime.now(timezone.utc).timestamp())
-    # 提取微信文章中的发布时间戳 ct
-    ct_match = re.search(r'\bct\s*=\s*["\']?(\d+)["\']?', raw_html)
-    if ct_match:
-        publish_time = int(ct_match.group(1))
-    else:
-        pt_match = re.search(r'\bpublish_time\s*=\s*["\']?(\d+)["\']?', raw_html)
-        if pt_match:
-            publish_time = int(pt_match.group(1))
+    # 发布时间：优先使用上游文章列表时间（与 WebUI 显示同源），其次 HTML 中的 ct/create_time；
+    # 两者都拿不到时置 0 表示未知，绝不使用当前系统时间（下载时间）冒充发布时间
+    hint_ts = normalize_publish_ts(publish_time_hint)
+    html_ts = extract_publish_time_from_html(raw_html)
+    if hint_ts and html_ts and abs(hint_ts - html_ts) > 3600:
+        logger.debug(f"[Downloader] 列表时间 {hint_ts} 与页面时间 {html_ts} 不一致，采用列表时间: {url}")
+    publish_time = hint_ts or html_ts or 0
 
     # 从 HTML 提取标题，增加多路 Fallback 兜底（属性顺序无关）
     page_title = ""
